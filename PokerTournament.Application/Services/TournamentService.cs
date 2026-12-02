@@ -991,13 +991,39 @@ public class TournamentService
         return [];
     }
 
-    public async Task UpdateBlindLevelsAsync(
-        Guid homeGameId, Guid tournamentId, UpdateTournamentBlindLevelsRequest request, CancellationToken ct = default)
+    /// <summary>Limite de níveis numa gravação (SPEC-20261202-1956): acima disso o payload é recusado.</summary>
+    public const int MaxBlindLevels = 300;
+
+    public const string BlindLevelsFinishedMessage = "O torneio já foi encerrado: os blinds não podem mais ser alterados.";
+    public const string BlindLevelsCancelledMessage = "O torneio foi cancelado: os blinds não podem mais ser alterados.";
+
+    /// <summary>O que a gravação dos níveis mudou — vai no evento <c>BlindLevelsUpdated</c> do hub e no histórico.</summary>
+    public sealed record BlindLevelsChange(int LevelCount, int? FirstChangedLevel, string Description);
+
+    /// <summary>
+    /// Regrava os níveis do torneio (delete-all-recreate) pela aba Blinds do painel (rota aninhada, com
+    /// <paramref name="homeGameId"/>) ou pelo Mais › Blinds do terminal (rota direta, <paramref name="homeGameId"/> nulo:
+    /// a política do token e o filtro de tenant já conferiram o acesso — SPEC-20261202-1956). Valida o payload (ao menos um
+    /// nível, numerados de 1 em diante sem pular, duração ≥ 1, blinds ≥ 0, intervalo com descrição), recusa torneio
+    /// encerrado/cancelado (400) e registra a atividade <c>BlindLevelsUpdated</c> com o autor (<paramref name="actorId"/>:
+    /// conta ou pedido do dealer) e o resumo "Blinds alterados: N níveis, do nível X em diante".
+    /// </summary>
+    public async Task<BlindLevelsChange> UpdateBlindLevelsAsync(
+        Guid? homeGameId, Guid tournamentId, UpdateTournamentBlindLevelsRequest request, Guid? actorId = null,
+        CancellationToken ct = default)
     {
         var tournament = await _db.Tournaments
             .Include(t => t.BlindLevels)
-            .FirstOrDefaultAsync(t => t.Id == tournamentId && t.HomeGameId == homeGameId, ct)
+            .FirstOrDefaultAsync(t => t.Id == tournamentId && (homeGameId == null || t.HomeGameId == homeGameId), ct)
             ?? throw new DomainException("Torneio não encontrado.");
+
+        if (tournament.Status == nameof(TournamentStatus.Finished))
+            throw new DomainException(BlindLevelsFinishedMessage);
+        if (tournament.Status == nameof(TournamentStatus.Cancelled))
+            throw new DomainException(BlindLevelsCancelledMessage);
+
+        var levels = ValidateBlindLevels(request);
+        var change = DescribeBlindLevelsChange(tournament.BlindLevels, levels);
 
         // SPEC-20261029-1720 (D2): no fim da estrutura o relógio fica em 00:00 e o organizador acrescenta níveis para
         // continuar. O tempo que passou parado em 00:00 não pode ir para o nível novo (o auto-avanço do relógio levaria o
@@ -1021,7 +1047,7 @@ public class TournamentService
         foreach (var level in tournament.BlindLevels.ToList())
             _db.TournamentBlindLevels.Remove(level);
 
-        foreach (var l in request.Levels.OrderBy(x => x.LevelNumber))
+        foreach (var l in levels)
         {
             tournament.BlindLevels.Add(new TournamentBlindLevel
             {
@@ -1032,11 +1058,87 @@ public class TournamentService
                 BigBlindAnte = l.BigBlindAnte,
                 DurationMinutes = l.DurationMinutes,
                 IsBreak = l.IsBreak,
-                BreakDescription = l.BreakDescription,
+                BreakDescription = l.IsBreak ? l.BreakDescription!.Trim() : null,
             });
         }
 
+        // Histórico (SPEC-20261202-1956): toda gravação, pelo painel ou pelo terminal, com quem fez (conta ou dealer). Sem
+        // desfazer: o delete-all-recreate não guarda o estado anterior
+        _db.TournamentActivities.Add(new TournamentActivity
+        {
+            TournamentId = tournament.Id,
+            Type = nameof(TournamentActivityType.BlindLevelsUpdated),
+            Description = change.Description,
+            CreatedBy = actorId
+        });
+
         await _db.SaveChangesAsync(ct);
+        return change;
+    }
+
+    /// <summary>
+    /// Payload dos níveis (SPEC-20261202-1956): ao menos um nível; numerados de 1 em diante, sem pular nem repetir (é como
+    /// a aba Blinds e a tela do terminal renumeram); duração ≥ 1 min; small, big e ante ≥ 0; intervalo com descrição.
+    /// Devolve os níveis em ordem. Mensagens com o número do nível, para a tela apontar a linha.
+    /// </summary>
+    private static List<UpdateTournamentBlindLevelsRequest.TournamentBlindLevelItem> ValidateBlindLevels(
+        UpdateTournamentBlindLevelsRequest request)
+    {
+        var levels = (request.Levels ?? []).OrderBy(l => l.LevelNumber).ToList();
+        if (levels.Count == 0)
+            throw new DomainException("Informe ao menos um nível de blinds.");
+        if (levels.Count > MaxBlindLevels)
+            throw new DomainException($"A estrutura aceita no máximo {MaxBlindLevels} níveis.");
+
+        for (var i = 0; i < levels.Count; i++)
+        {
+            var l = levels[i];
+            if (l.LevelNumber != i + 1)
+                throw new DomainException("Os níveis precisam ser numerados de 1 em diante, sem pular nem repetir.");
+            if (l.DurationMinutes < 1)
+                throw new DomainException($"Nível {l.LevelNumber}: a duração precisa ser de pelo menos 1 minuto.");
+            if (l.SmallBlind < 0 || l.BigBlind < 0 || l.Ante < 0 || l.BigBlindAnte < 0)
+                throw new DomainException($"Nível {l.LevelNumber}: os blinds e o ante não podem ser negativos.");
+            if (l.IsBreak && string.IsNullOrWhiteSpace(l.BreakDescription))
+                throw new DomainException($"Nível {l.LevelNumber}: o intervalo precisa de uma descrição.");
+        }
+        return levels;
+    }
+
+    /// <summary>
+    /// Resumo da gravação para o histórico: "Blinds alterados: N níveis, do nível X em diante" (X = primeiro nível que mudou
+    /// em relação ao que estava gravado, contando acréscimos e remoções); regravação igual → "sem mudança nos valores".
+    /// </summary>
+    private static BlindLevelsChange DescribeBlindLevelsChange(
+        IEnumerable<TournamentBlindLevel> current, List<UpdateTournamentBlindLevelsRequest.TournamentBlindLevelItem> next)
+    {
+        var old = current.OrderBy(l => l.LevelNumber).ToList();
+        int? firstChanged = null;
+        for (var i = 0; i < Math.Max(old.Count, next.Count); i++)
+        {
+            if (i >= old.Count || i >= next.Count)
+            {
+                firstChanged = i + 1;
+                break;
+            }
+            var a = old[i];
+            var b = next[i];
+            var same = a.LevelNumber == b.LevelNumber && a.SmallBlind == b.SmallBlind && a.BigBlind == b.BigBlind
+                && a.Ante == b.Ante && a.BigBlindAnte == b.BigBlindAnte && a.DurationMinutes == b.DurationMinutes
+                && a.IsBreak == b.IsBreak
+                && (!b.IsBreak || string.Equals(a.BreakDescription?.Trim(), b.BreakDescription?.Trim(), StringComparison.Ordinal));
+            if (!same)
+            {
+                firstChanged = i + 1;
+                break;
+            }
+        }
+
+        var count = next.Count == 1 ? "1 nível" : $"{next.Count} níveis";
+        var description = firstChanged is { } from
+            ? $"Blinds alterados: {count}, do nível {from} em diante"
+            : $"Blinds regravados: {count}, sem mudança nos valores";
+        return new BlindLevelsChange(next.Count, firstChanged, description);
     }
 
     public async Task<TournamentResponse> UpdateStatusAsync(

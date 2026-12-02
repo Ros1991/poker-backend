@@ -19,5 +19,7 @@ public enum TournamentActivityType
                              // valendo e o devido de cada jogador foi recalculado — SPEC-20261103-1927
     PlayerLinked,           // pedido "sou eu" aprovado: jogador vinculado à conta (e-mail copiado ou mantido) — SPEC-20261108-1632
     PlayerLinkDeclined,     // pedido "sou eu" recusado pelo organizador — SPEC-20261108-1632
-    PlayerUnlinked          // vínculo jogador ↔ conta desfeito pelo organizador ou pelo Admin — SPEC-20261108-1632
+    PlayerUnlinked,         // vínculo jogador ↔ conta desfeito pelo organizador ou pelo Admin — SPEC-20261108-1632
+    BlindLevelsUpdated      // níveis de blinds do torneio regravados (aba Blinds do painel ou Mais › Blinds do terminal,
+                            // inclusive pelo dealer por QR) — SPEC-20261202-1956; sem desfazer (delete-all-recreate)
 }

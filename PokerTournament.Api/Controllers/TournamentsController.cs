@@ -15,11 +15,13 @@ namespace PokerTournament.Api.Controllers;
 public class TournamentsController : ControllerBase
 {
     private readonly TournamentService _tournamentService;
+    private readonly TimerService _timerService;
     private readonly IHubContext<TournamentHub> _hubContext;
 
-    public TournamentsController(TournamentService tournamentService, IHubContext<TournamentHub> hubContext)
+    public TournamentsController(TournamentService tournamentService, TimerService timerService, IHubContext<TournamentHub> hubContext)
     {
         _tournamentService = tournamentService;
+        _timerService = timerService;
         _hubContext = hubContext;
     }
 
@@ -81,11 +83,15 @@ public class TournamentsController : ControllerBase
         return Ok(result);
     }
 
+    // Aba Blinds do painel. Também registra a atividade BlindLevelsUpdated (com quem fez) e avisa o grupo do torneio —
+    // TimerStateChanged e BlindLevelsUpdated —, como a rota direta do terminal (SPEC-20261202-1956)
     [HttpPut("{id:guid}/blind-levels")]
     public async Task<ActionResult> UpdateBlindLevels(
         Guid homeGameId, Guid id, [FromBody] UpdateTournamentBlindLevelsRequest request, CancellationToken ct)
     {
-        await _tournamentService.UpdateBlindLevelsAsync(homeGameId, id, request, ct);
+        var change = await _tournamentService.UpdateBlindLevelsAsync(homeGameId, id, request, GetUserId(), ct);
+        var state = await _timerService.GetTimerStateAsync(id, ct);
+        await BlindLevelsBroadcast.SendAsync(_hubContext, id, state, change, ct);
         return Ok(new { message = "Blinds atualizados." });
     }
 
